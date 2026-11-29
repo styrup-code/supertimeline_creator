@@ -4,7 +4,7 @@ import argparse
 import calendar
 import concurrent.futures
 import copy
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 import datetime as dt
 import errno
@@ -36,6 +36,7 @@ VELO_ACCESSORS = frozenset(('auto', 'ntfs', 'file', 'ntfs_vss'))
 _log_context = threading.local()
 _log_lock = threading.Lock()
 _password_lock = threading.Lock()
+_password_context = threading.local()
 
 
 def log(message):
@@ -47,6 +48,17 @@ def log(message):
 def command(*args):
     log('+ ' + ' '.join(map(str, args)))
     subprocess.run(list(map(str, args)), check=True)
+
+
+@contextmanager
+def password_session():
+    """Cache an entered password only while one archive is being processed."""
+    previous = getattr(_password_context, 'cache', None)
+    _password_context.cache = {}
+    try:
+        yield
+    finally:
+        _password_context.cache = previous
 
 
 def resource_plan(archive_count):
@@ -539,25 +551,33 @@ def decrypt_archive(archive, dest):
                                 text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         return result.returncode == 0
 
+    passwords = []
     if ZIP_PASSWORD_FILE.exists():
-        password = ZIP_PASSWORD_FILE.read_text(encoding='utf-8')
+        passwords.append(('shared', ZIP_PASSWORD_FILE.read_text(encoding='utf-8')))
+    cache = getattr(_password_context, 'cache', None)
+    cached = cache.get(archive.resolve()) if cache is not None else None
+    if cached is not None and cached not in {password for _, password in passwords}:
+        passwords.append(('previously entered', cached))
+    for source, password in passwords:
         if attempt(password):
             return
         # A failed extraction may have written partial files; never mix attempts.
         shutil.rmtree(dest)
         dest.mkdir()
-        log('Shared ZIP password failed or the archive is damaged; requesting a password')
+        log(f'{source.capitalize()} ZIP password failed or the archive is damaged; requesting a password')
     if not sys.stdin.isatty():
         raise RuntimeError('Encrypted ZIP requires an interactive terminal for its password')
     with _password_lock:
         password = getpass.getpass(f'Password for {archive.name}: ')
         if not attempt(password):
             raise RuntimeError('Encrypted ZIP extraction failed; password may be incorrect or archive damaged')
+        if cache is not None:
+            cache[archive.resolve()] = password
 
 
-def extract_evidence(archive, dest):
+def extract_evidence(archive, dest, collection=None):
     if archive.is_dir():
-        return extract_collection(DirectoryArchive(archive), dest, source_dir=archive)
+        return extract_collection(DirectoryArchive(archive), dest, source_dir=archive, collection=collection)
     with zipfile.ZipFile(archive) as z:
         # Validate every member before passing an archive to 7-Zip.
         entries = [(info, member_path(info)) for info in z.infolist()]
@@ -568,8 +588,8 @@ def extract_evidence(archive, dest):
             with tempfile.TemporaryDirectory(prefix='encrypted-', dir=dest.parent) as temp:
                 decrypted = Path(temp)
                 decrypt_archive(archive, decrypted)
-                return extract_collection(DirectoryArchive(decrypted), dest, source_dir=decrypted)
-        return extract_collection(z, dest, archive=archive)
+                return extract_collection(DirectoryArchive(decrypted), dest, source_dir=decrypted, collection=collection)
+        return extract_collection(z, dest, archive=archive, collection=collection)
 
 
 class CollectionView:
@@ -597,8 +617,8 @@ class CollectionView:
         return self.archive.open(self.original[name])
 
 
-def collection_root(entries):
-    """Find a single collection root from uploads or drive-root MFTs."""
+def collection_roots(entries):
+    """Find all KAPE and Velociraptor collection roots in an input."""
     velo_roots = set()
     kape_roots = set()
     for info, parts in entries:
@@ -616,15 +636,46 @@ def collection_root(entries):
     roots = {('velociraptor', root) for root in velo_roots} | {('kape', root) for root in kape_roots}
     if not roots:
         raise ValueError('No $MFT at a KAPE drive root or supported Velociraptor uploads found')
+    return sorted(roots, key=lambda item: (item[0], item[1]))
+
+
+def collection_root(entries):
+    """Find a single collection root, for callers that need one view."""
+    roots = collection_roots(entries)
     if len(roots) != 1:
         labels = sorted(f'{kind}: {"/".join(root) or "."}' for kind, root in roots)
         raise ValueError('Multiple collection roots found; separate collections before processing: ' + ', '.join(labels))
-    return next(iter(roots))
+    return roots[0]
 
 
-def extract_collection(z, dest, archive=None, source_dir=None):
+def collection_roots_for(archive):
+    """Read collection roots from ZIP metadata or an extracted directory."""
+    if archive.is_dir():
+        view = DirectoryArchive(archive)
+        entries = [(info, member_path(info)) for info in view.infolist()]
+    else:
+        with zipfile.ZipFile(archive) as z:
+            entries = [(info, member_path(info)) for info in z.infolist()]
+    return collection_roots(entries)
+
+
+def collection_output_name(archive, prefix):
+    """Make a stable, filesystem-safe output stem for one collection."""
+    base = archive.name if archive.is_dir() else archive.stem
+    if not prefix:
+        return base
+    label = '-'.join(prefix)
+    label = re.sub(r'[^A-Za-z0-9._-]+', '_', label).strip('._-')
+    if not label:
+        raise ValueError(f'Cannot derive a safe output name from collection root {prefix!r}')
+    return f'{base}--{label}'
+
+
+def extract_collection(z, dest, archive=None, source_dir=None, collection=None):
     entries = [(info, member_path(info)) for info in z.infolist()]
-    kind, prefix = collection_root(entries)
+    kind, prefix = collection if collection is not None else collection_root(entries)
+    if (kind, prefix) not in collection_roots(entries):
+        raise ValueError(f'Collection root does not exist in input: {kind}: {"/".join(prefix) or "."}')
     view = CollectionView(z, entries, prefix)
     entries = view.entries
     has_velo = kind == 'velociraptor'
@@ -855,7 +906,10 @@ def process_plaso(source, window, filters_enabled, event_filter, include_duplica
             log(f'Created {target}')
 
 
-def process(archive, timezone, window, workers, filters_enabled=True, event_filter=None, image_drive_letter='C', include_vss=False, include_duplicates=False):
+def process_collection(archive, timezone, window, workers, filters_enabled=True, event_filter=None,
+                       image_drive_letter='C', include_vss=False, include_duplicates=False,
+                       collection=None):
+    """Process one image or one collection within a multi-collection ZIP."""
     disk_image = archive.is_file() and archive.suffix.lower() in ('.e01', '.dd', '.img', '.raw')
     if include_vss and not disk_image:
         log('--include-vss applies only to E01/raw disk images; this input uses its existing processing path')
@@ -863,7 +917,7 @@ def process(archive, timezone, window, workers, filters_enabled=True, event_filt
         event_filter = load_event_filter()
     if archive.is_file() and archive.suffix.lower() == '.plaso':
         return process_plaso(archive, window, filters_enabled, event_filter, include_duplicates)
-    name = archive.name if archive.is_dir() else archive.stem
+    name = collection_output_name(archive, collection[1]) if collection is not None else (archive.name if archive.is_dir() else archive.stem)
     output = OUTPUT / (name + '-supertimeline.csv')
     report = OUTPUT / (name + '-plaso-warnings.txt')
     plaso_dir = OUTPUT / 'plaso'
@@ -884,7 +938,7 @@ def process(archive, timezone, window, workers, filters_enabled=True, event_filt
             from vhdx_reader import extract_vhdx
             mfts, normalization = extract_vhdx(archive, evidence, log)
         else:
-            mfts, normalization = extract_evidence(archive, evidence)
+            mfts, normalization = extract_evidence(archive, evidence, collection)
         storage = work / 'timeline.plaso'
         # Docker enforces the aggregate cap. Plaso's default 4 GiB per-process
         # address-space limit caused silent per-file failures with six workers.
@@ -916,6 +970,28 @@ def process(archive, timezone, window, workers, filters_enabled=True, event_filt
         publish_outputs(((storage, plaso_output), (warning_file, report), (csv_path, output)))
         for target in (output, report, plaso_output):
             log(f'Created {target}')
+
+
+def process(archive, timezone, window, workers, filters_enabled=True, event_filter=None,
+            image_drive_letter='C', include_vss=False, include_duplicates=False):
+    """Process an input, splitting a ZIP or folder with several collections."""
+    with password_session():
+        collection_input = archive.is_dir() or archive.suffix.lower() == '.zip'
+        if not collection_input:
+            return process_collection(archive, timezone, window, workers, filters_enabled, event_filter,
+                                      image_drive_letter, include_vss, include_duplicates)
+        collections = collection_roots_for(archive)
+        names = [collection_output_name(archive, prefix) for _, prefix in collections]
+        if len(names) != len({name.casefold() for name in names}):
+            raise ValueError('Collection roots produce colliding output names')
+        if len(collections) > 1:
+            log(f'Found {len(collections)} collections; creating one timeline per collection')
+        for collection in collections:
+            kind, prefix = collection
+            label = '/'.join(prefix) or '.'
+            log(f'=== Collection: {kind}: {label} ===')
+            process_collection(archive, timezone, window, workers, filters_enabled, event_filter,
+                               image_drive_letter, include_vss, include_duplicates, collection)
 
 
 def main():

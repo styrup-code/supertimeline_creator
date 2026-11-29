@@ -120,7 +120,12 @@ collected `$MFT`. An extracted Velociraptor collection must retain its `uploads/
 collection folder itself; wrapper folders above the collection root are
 supported for ZIPs and extracted folders. The collection root is identified
 from Velociraptor `uploads/` paths or a KAPE drive-root `$MFT`; multiple
-independent collection roots in one input are rejected rather than combined.
+independent collection roots in one ZIP or extracted folder are processed
+separately rather than combined. Their CSVs, Plaso databases and warning
+reports use the input archive name plus the collection root, for example
+`hunt--host-one-supertimeline.csv`. This keeps artifacts from separate hosts
+traceable to their collection. A collection that cannot be identified from a
+Velociraptor `uploads/` path or a KAPE drive-root `$MFT` is rejected.
 A directory containing supported image files is otherwise treated as a batch.
 If it contains both drive folders and images, it is treated as an extracted
 collection. Extracted subfolders inside batch folders are not discovered

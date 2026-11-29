@@ -331,6 +331,34 @@ class RunnerTests(unittest.TestCase):
                 runner.extract_evidence(archive, dest)
             self.assertEqual(list(dest.iterdir()), [])
 
+    def test_multiple_velociraptor_collections_get_separate_staging_and_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'hunt.zip'
+            with zipfile.ZipFile(archive, 'w') as z:
+                for host in ('host-one', 'host-two'):
+                    prefix = f'{host}/'
+                    z.writestr(prefix + 'uploads/ntfs/C%3A/$MFT', host.encode())
+                    z.writestr(prefix + 'uploads.json', json.dumps({
+                        'vfs_path': 'mft', '_Components': ['uploads', 'ntfs', 'C:', '$MFT'],
+                        'file_size': len(host)}) + '\n')
+                    z.writestr(prefix + 'results/Windows.Triage.Targets%2FAll_Matches_Metadata.json', json.dumps({
+                        'SourceFile': 'mft', 'Accessor': 'ntfs',
+                        'Modified': '2020-01-02T03:04:05Z', 'LastAccessed': '2020-01-03T03:04:05Z'}) + '\n')
+            collections = runner.collection_roots_for(archive)
+            self.assertEqual(collections, [('velociraptor', ('host-one',)), ('velociraptor', ('host-two',))])
+            self.assertEqual([runner.collection_output_name(archive, prefix) for _, prefix in collections],
+                             ['hunt--host-one', 'hunt--host-two'])
+            for collection in collections:
+                dest = root / collection[1][0]
+                dest.mkdir()
+                mfts, report = runner.extract_evidence(archive, dest, collection)
+                self.assertEqual(mfts[0].read_bytes(), collection[1][0].encode())
+                self.assertTrue(any('restored 1' in line for line in report))
+            with mock.patch.object(runner, 'process_collection') as process_collection:
+                runner.process(archive, 'UTC', None, 1, filters_enabled=False)
+            self.assertEqual([call.args[-1] for call in process_collection.call_args_list], collections)
+
     @unittest.skipUnless(shutil.which('7z'), '7z is required')
     def test_nested_encrypted_and_deflate64_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
